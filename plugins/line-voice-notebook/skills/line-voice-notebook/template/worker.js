@@ -190,7 +190,7 @@ const askLine = (k) => `❓「${k.name}」${k.heard && k.heard !== k.name ? `（
 
 // ───── 顯示用 ─────
 const whoTag = (r) => (r.who && !r.title.includes(r.who) ? `｜${r.who}` : "");
-const itemLine = (r) => `${icon(r.cat)} ${r.kind === "todo" ? (r.done ? "✔️ " : "☐ ") : ""}${r.t ? r.t + (r.end ? "–" + r.end : "") + " " : ""}${r.title}${r.alt ? "❓" : ""}${whoTag(r)}${r.place ? ` 📍${r.place}` : ""}`;
+const itemLine = (r) => `${icon(r.cat)} ${r.kind === "todo" ? (r.done ? "✔️ " : "☐ ") : r.done ? "✅ " : ""}${r.t ? r.t + (r.end ? "–" + r.end : "") + " " : ""}${r.title}${r.alt ? "❓" : ""}${whoTag(r)}${r.place ? ` 📍${r.place}` : ""}`;
 const noteLine = (r) => `${icon(r.cat)} ${r.title}${r.alt ? "❓" : ""}${whoTag(r)}${r.note ? `：${r.note}` : ""}`;
 const byTime = (a, b) => (a.t || "99").localeCompare(b.t || "99");
 const doneBtn = (r) => qpb(`✅ ${r.title}`, `done=${r.date || "todo"}|${r.id}`, `${r.title} 做完了`);
@@ -225,8 +225,93 @@ async function dayView(env, day = twDate(), greet = false) {
   const asks = list.filter((r) => r.alt).map((r) => ({ name: r.who, heard: r.heard, alt: r.alt }))
     .filter((k, i, a) => k.name && a.findIndex((x) => x.name === k.name) === i).slice(0, 2);
   if (asks.length) parts.push(`這幾個名字我沒把握，不對的話按下面改：\n${asks.map(askLine).join("\n")}`);
-  const msgs = [{ type: "text", text: parts.join("\n\n").slice(0, 4900) }];
+  const ck = checklist(day, list);
+  if (ck) parts.push("👇 下面的清單：做完點一下就打勾 ✅");
+  const msgs = [{ type: "text", text: parts.join("\n\n").slice(0, 4900) }, ...(ck ? [ck] : [])];
   return withQuick(msgs, await quick(env, [...nameButtons(asks), ...btns]));
+}
+
+// ───── 打勾清單（2026-11-30 加）：行程、待辦前面一個 ☐，點一下變 ✅，再點一次取消打勾；右邊「取消」＝這件不做了 ─────
+// items：那天的資料（會自己挑行程＋待辦、照時間排）；title：卡片標題（提醒推播用「⏰ 現在要做的」）
+function checklist(day, items, title) {
+  const rows0 = items.filter((r) => r.kind !== "note" && r.id).sort(byTime);
+  if (!rows0.length) return null;
+  const left = rows0.filter((r) => !r.done).length;
+  const which = day === twDate() ? "今天" : day === twDate(1) ? "明天" : `${md(day)}（${wk(day)}）`;
+  const rows = rows0.slice(0, 20).map((r) => {
+    const s = `${icon(r.cat)} ${r.t ? r.t + " " : ""}${r.title}${whoTag(r)}`;
+    return { type: "box", layout: "horizontal", spacing: "md", margin: "lg", contents: [
+      { type: "box", layout: "horizontal", flex: 1, spacing: "sm",
+        action: { type: "postback", label: "打勾", data: `ck=${r.date || day}|${r.id}`, displayText: (r.done ? `取消打勾：${r.title}` : `✅ ${r.title}`).slice(0, 280) },
+        contents: [txt(r.done ? "✅" : "☐", { flex: 0 }), txt(s, { flex: 1, wrap: true, lineSpacing: "12px", decoration: r.done ? "line-through" : "none" })] },
+      txt("取消", { flex: 0, color: C.main, gravity: "center", action: { type: "postback", label: "取消", data: `cx=${r.date || day}|${r.id}`, displayText: `取消 ${md(day)} ${r.title}`.slice(0, 280) } }),
+    ] };
+  });
+  return {
+    type: "flex", altText: `${title || `✅ ${which}的清單`}：還有 ${left} 件沒做`.slice(0, 390),
+    contents: { type: "bubble", size: "giga", styles: { body: { backgroundColor: C.bg } },
+      body: { type: "box", layout: "vertical", paddingAll: "16px", contents: [
+        txt(title || `✅ ${which}的清單`, { size: "xl", weight: "bold", color: C.main, wrap: true }),
+        txt(left ? `還有 ${left} 件沒做・做完 ${rows0.length - left} 件` : `全部做完了 👏（${rows0.length} 件）`, { wrap: true, margin: "sm" }),
+        txt("點左邊打勾，不做了點「取消」", { wrap: true, margin: "sm" }),
+        ...rows,
+      ] } },
+  };
+}
+
+async function toggleCheck(env, day, id) {
+  if (!isDate(day)) return null;
+  const list = await getDay(env, day);
+  const r = list.find((x) => x.id === id);
+  if (!r) return [{ type: "text", text: "這件已經取消或刪掉了 👌", quickReply: await quick(env) }];
+  if (r.done) { delete r.done; delete r.doneAt; } else { r.done = true; r.doneAt = `${twDate()} ${twTime()}`; }
+  await putJ(env, `day:${day}`, list);
+  return withQuick([checklist(day, list)], await quick(env));
+}
+
+// 取消：從清單、月曆、手機行事曆拿掉（手機行事曆 15 分鐘～1 小時內同步消失）；留一份在 cancelled 可以復原
+async function cancelItem(env, day, id) {
+  const key = day ? `day:${day}` : "todo";
+  const list = await getList(env, key);
+  const i = list.findIndex((x) => x.id === id);
+  if (i < 0) return null;
+  const [gone] = list.splice(i, 1);
+  list.length ? await putJ(env, key, list) : await env.DB.delete(key);
+  const bin = await getList(env, "cancelled");
+  bin.unshift({ day, rec: gone, at: `${twDate()} ${twTime()}` });
+  await putJ(env, "cancelled", bin.slice(0, 30));
+  return { day, rec: gone, list, text: `${day ? `${md(day)}（${wk(day)}）` : ""}${gone.t ? gone.t + " " : ""}${gone.title}${whoTag(gone)}` };
+}
+const CANCEL_TAIL = "LINE 清單、月曆都拿掉了；手機行事曆 15 分鐘～1 小時內會自動消失。";
+const restoreBtn = (c) => qpb(`↩️ 復原 ${c.rec.title}`, `rs=${c.rec.id}`, `復原 ${c.rec.title}`);
+async function restoreItem(env, id) {
+  const bin = await getList(env, "cancelled");
+  const j = bin.findIndex((x) => x.rec.id === id);
+  if (j < 0) return "找不到這件，可能已經復原過了 👌";
+  const [c] = bin.splice(j, 1);
+  await putJ(env, "cancelled", bin);
+  await pushTo(env, c.day ? `day:${c.day}` : "todo", c.rec);
+  return `↩️ 復原了：${c.day ? md(c.day) + " " : ""}${c.rec.t ? c.rec.t + " " : ""}${c.rec.title}`;
+}
+// 用講的取消（「取消明天下午兩點的拜訪」「客戶A不約了」）：從今天起 60 天內＋沒日期的待辦，找最像的那件
+async function cancelBySay(env, a) {
+  const q = clean(a.title) + clean(a.who), t = isTime(a.time) ? pad(a.time) : "";
+  if (!q && !t) return null;
+  const from = isDate(a.date) ? a.date : twDate(), to = isDate(a.date) ? a.date : twDate(60);
+  const qs = [...new Set(q.replace(/取消|行程|的/g, ""))];
+  const score = (r) => { const s = r.title + (r.who || "") + (r.place || ""); return qs.length ? qs.filter((c) => s.includes(c)).length / qs.length : 0; };
+  let best = null;
+  const consider = (day, r) => {
+    if (r.kind === "note") return;
+    let s = score(r);
+    if (q && s < 0.5) return;
+    if (t) { if (r.t === t) s += 1; else if (!q) return; }
+    if (!best || s > best.s + 0.01 || (Math.abs(s - best.s) <= 0.01 && day && (!best.day || day < best.day))) best = { s, day, r };
+  };
+  for (const [day, list] of Object.entries(await days(env, from, to))) for (const r of list) consider(day, r);
+  if (!isDate(a.date)) for (const r of await getList(env, "todo")) consider("", r);
+  if (!best && isDate(a.date)) return cancelBySay(env, { ...a, date: "" }); // AI 日期填錯 → 放寬再找一次
+  return best ? cancelItem(env, best.day, best.r.id) : null;
 }
 
 async function todoView(env) {
@@ -511,6 +596,8 @@ actions 每一筆是以下其中一種（欄位沒講到就給空字串）：
 3. 記事（已經發生的事、成果、對方說了什麼、想法、靈感、心得，不用排也不用做）：{"type":"note","date":"YYYY-MM-DD 發生的日期，沒講就今天","cat":"分類","title":"一句話重點","who":"","note":"細節（金額、對方的需求…）"}
 4. 做完了（他說某件待辦做完了）：{"type":"done","title":"做完的是哪件事"}
 5. 改字（他說之前某個名字或字聽錯要改，例如「剛剛的王大明是王大銘」）：{"type":"fix","from":"錯的寫法","to":"正確寫法"}
+6. 取消已經記下的行程或待辦（「取消」「不去了」「不約了」「延期」「改天」；句子有「取消」一定是 cancel，不要變成新的行程）：{"type":"cancel","date":"YYYY-MM-DD 有講哪天才填","time":"HH:MM 有講幾點才填","title":"要取消的是什麼（關鍵字，例如：拜訪、開會、繳費）","who":"相關的人"}
+   - 改時間（「客戶A改到下午四點」）＝ 一筆 cancel（原本的日期、時間沒講就空字串）＋ 一筆新的 event（新的日期、時間）。
 分類 cat 只能填這 ${Object.keys(CATS).length} 個其中一個：
 ${Object.keys(CATS).map((k) => { const c = (CFG.categories || []).find((x) => String(x.name).replace(/\s/g, "") === k); return `- ${k}：${(c && c.desc) || (k === FALLBACK ? "不屬於其他類的雜事" : CAT_NAME[k])}`; }).join("\n")}
 （都不像就填「${FALLBACK}」）
@@ -604,8 +691,23 @@ async function apply(env, plan, text = "") {
   const knownNames = new Set(await getList(env, "names"));
   const when = (d, t) => `${md(d)}（${wk(d)}）${d === twDate() ? "今天" : d === twDate(1) ? "明天" : ""}${t ? " " + t : ""}`;
   const src = text.slice(0, 200);
+  const restore = [];
+  // AI 偶爾把「明天開會取消」當成新行程「取消開會」→ 程式改成取消
   for (const a of plan.actions || []) {
+    if (/^(event|todo)$/.test(clean(a.type)) && /取消|不去了|不約了/.test(clean(a.title)) && /取消|不去|不約/.test(text)) {
+      a.type = "cancel"; a.title = clean(a.title).replace(/取消|不去了|不約了/g, ""); a.time = "";
+    }
+  }
+  // 取消先做（改時間＝取消舊的＋記新的，先取消才不會把新的那件也取消掉）
+  const acts = [...(plan.actions || [])].sort((x, y) => (clean(y.type) === "cancel") - (clean(x.type) === "cancel"));
+  for (const a of acts) {
     const type = clean(a.type);
+    if (type === "cancel") {
+      const c = await cancelBySay(env, a);
+      if (c) { lines.push(`❌ 取消了：${c.text}\n　${CANCEL_TAIL}`); restore.push(c); got.push(`❌取消 ${c.rec.title}`); }
+      else lines.push(`🤔 找不到「${[isDate(a.date) ? md(a.date) : "", clean(a.time), clean(a.title), clean(a.who)].filter(Boolean).join(" ")}」這件，按「今天」或「這週」看清單，點那件右邊的「取消」`);
+      continue;
+    }
     const cat = catOf(a.cat);
     const title = clean(a.title).slice(0, 60);
     const aiName = clean(a.who), heard = clean(a.heard) || aiName;
@@ -668,7 +770,7 @@ async function apply(env, plan, text = "") {
       got.push(`✏️ ${from}→${to}`);
     }
   }
-  return { lines, btns, asks, got };
+  return { lines, btns, asks, got, restore };
 }
 
 async function understand(env, raw, fromVoice = false) {
@@ -682,16 +784,16 @@ async function understand(env, raw, fromVoice = false) {
     await alertAdmin(env, "AI 看不懂／壞掉", e.message + "\n你說：" + text);
     return [{ type: "text", text: `${heard}📒 原話先存進記事本了，不過 AI 有點狀況，等修好再幫你分類。`, quickReply: await quick(env) }];
   }
-  const { lines, btns, asks, got } = await apply(env, plan, text);
+  const { lines, btns, asks, got, restore } = await apply(env, plan, text);
   if (got.length) {
     try { const lg = await getList(env, logKey); const e = lg.find((x) => x.id === logId); if (e) { e.got = got; await putJ(env, logKey, lg); } } catch {}
   }
   const calNote = (await env.DB.get("cal_installed")) ? "" : "\n\n📲 還沒裝到手機行事曆的話，按下面「裝到手機行事曆」，只要一次。";
   const askNote = asks.length ? `\n\n名字我先這樣寫，不對的話按下面改：\n${asks.map(askLine).join("\n")}` : "";
   let out;
-  if (lines.length) out = `${heard}OK，幫你記了 👌\n\n${lines.join("\n\n")}${askNote}${plan.unclear ? `\n\n🤔 另外：${plan.unclear}` : ""}${calNote}`;
+  if (lines.length) out = `${heard}OK，${restore.length && !btns.length ? "幫你處理好了" : "幫你記了"} 👌\n\n${lines.join("\n\n")}${askNote}${plan.unclear ? `\n\n🤔 另外：${plan.unclear}` : ""}${calNote}`;
   else out = `${heard}📒 OK，原話記進記事本了。${plan.unclear ? `\n\n🤔 ${plan.unclear}` : ""}`;
-  const extra = [...nameButtons(asks.slice(0, 1)),
+  const extra = [...restore.slice(0, 2).map(restoreBtn), ...nameButtons(asks.slice(0, 1)),
     ...btns.slice(0, 2).map((b) => qpb(`🏷️ 改分類 ${b.title}`, `cat=${b.ref}`, `改「${b.title}」的分類`)),
     ...btns.slice(0, 3).map((b) => qpb(`刪 ${b.title}`, `undo=${b.ref}`, `刪掉「${b.title}」`))];
   return [{ type: "text", text: out.slice(0, 4900), quickReply: await quick(env, extra) }];
@@ -741,7 +843,7 @@ async function buildIcs(env) {
       const desc = [`分類：${CAT_NAME[r.cat] || r.cat}`, r.who && `👤 ${r.who}`, r.place && `📍 ${r.place}`, r.note && `📝 ${r.note}`, r.src && `你當時說：「${r.src}」`].filter(Boolean).join("\n");
       if (r.kind === "event") {
         const mins = r.end ? (msOf(date, r.end) - msOf(date, r.t)) / 60e3 : 60;
-        ev(`ev-${r.id}`, `${icon(r.cat)} ${r.title}${whoTag(r)}`, date, r.t, mins, desc, r.t ? [`-PT${BEFORE}M`] : []);
+        ev(`ev-${r.id}`, `${r.done ? "✅" : icon(r.cat)} ${r.title}${whoTag(r)}`, date, r.t, mins, desc, r.t && !r.done ? [`-PT${BEFORE}M`] : []);
       } else {
         ev(`td-${r.id}`, `${r.done ? "✔️" : "📌"} ${r.title}${whoTag(r)}`, date, r.t, 15, desc, r.t && !r.done ? ["PT0M"] : []);
       }
@@ -819,7 +921,7 @@ const HELP_TEXT = `📒 ${BOT}怎麼用（語音或打字都可以）
 每天 ${MORNING} 推今日摘要。`;
 
 // 最近 15 句對話（講什麼、回什麼），壞掉時查這個
-const PB_SAID = { undo: "按了「刪」", nm: "按了名字按鈕", day: "點了月曆的日期", cal: "看下個月", done: "按了 ✅", cat: "按了改分類", setcat: "選了分類" };
+const PB_SAID = { ck: "按了打勾", cx: "按了取消", rs: "按了復原", undo: "按了「刪」", nm: "按了名字按鈕", day: "點了月曆的日期", cal: "看下個月", done: "按了 ✅", cat: "按了改分類", setcat: "選了分類" };
 async function remember(env, ev, text, out) {
   let said = text;
   if (ev.type === "postback") said = PB_SAID[[...new URLSearchParams(ev.postback.data.replace(/^s=1&/, "")).keys()][0]] || "按了按鈕";
@@ -868,6 +970,15 @@ async function command(env, text) {
 async function onPostback(env, data) {
   const p = new URLSearchParams(data);
   if (p.get("undo")) return [{ type: "text", text: await undo(env, p.get("undo")), quickReply: await quick(env) }];
+  if (p.get("ck")) { const [day, id] = p.get("ck").split("|"); return toggleCheck(env, day, id); }
+  if (p.get("cx")) {
+    const [day, id] = p.get("cx").split("|");
+    const c = isDate(day) ? await cancelItem(env, day, id) : null;
+    if (!c) return [{ type: "text", text: "這件已經取消或刪掉了 👌", quickReply: await quick(env) }];
+    const ck = checklist(day, c.list);
+    return withQuick([{ type: "text", text: `❌ 取消了：${c.text}\n${CANCEL_TAIL}\n按錯了按下面「↩️ 復原」。` }, ...(ck ? [ck] : [])], await quick(env, [restoreBtn(c)]));
+  }
+  if (p.get("rs")) return [{ type: "text", text: await restoreItem(env, p.get("rs")), quickReply: await quick(env) }];
   if (p.get("done")) {
     const [where, id] = p.get("done").split("|");
     const r = await finishTodo(env, where, id);
@@ -1030,9 +1141,10 @@ async function remind(env) {
     return alertAdmin(env, "LINE 免費額度快用完", `本月已用 ${used}／200 則，行程提醒先改靠手機行事曆響，早上摘要照推`, true);
   }
   const rows = due.map((r) => `${itemLine(r)}（${r.kind === "event" ? (r.mins > 0 ? `${r.mins} 分鐘後` : "現在") : r.mins >= 0 ? "現在" : `${-r.mins} 分鐘前`}）${r.note ? `\n　📝${r.note}` : ""}`);
-  const btns = due.filter((r) => r.kind === "todo").slice(0, 4).map(doneBtn);
+  // 同時間好幾件 → 一張打勾清單（同一次推播，不多算 LINE 額度）
+  const ck = checklist(due[0].date, due, `⏰ 現在要做的（${due.length} 件）`);
   try {
-    await line(env, "/message/push", { to: owner, messages: [{ type: "text", text: `⏰ 提醒\n\n${rows.join("\n")}`.slice(0, 4900), quickReply: await quick(env, btns) }] });
+    await line(env, "/message/push", { to: owner, messages: withQuick([{ type: "text", text: `⏰ 提醒\n\n${rows.join("\n")}\n\n👇 做完點一下就打勾 ✅`.slice(0, 4900) }, ...(ck ? [ck] : [])], await quick(env)) });
     await save();
   } catch (e) { await alertAdmin(env, "提醒推播失敗", e.message); }
 }
@@ -1153,6 +1265,17 @@ export default {
               : { type: "message", source: { userId: uid }, replyToken: "t", message: { type: "text", text: url.searchParams.get("q") || "" } };
           await handleEvent(env, ev);
           return Response.json({ sent: env.__sent });
+        }
+        if (url.pathname === "/test-validate") { // 訊息格式送 LINE 官方驗證（不會真的發），要全部 200
+          const h = { "Content-Type": "application/json", Authorization: "Bearer " + (await token(env)) };
+          const d = url.searchParams.get("d") || twDate(1);
+          const sets = { 那天: await dayView(env, d), 今天: await dayView(env), 早安週一: await morningMsgs(env, true), 提醒: url.searchParams.get("remind") ? JSON.parse(url.searchParams.get("remind")) : [{ type: "text", text: "x" }] };
+          const out = {};
+          for (const [k, msgs] of Object.entries(sets)) {
+            const r = await fetch(API + "/message/validate/push", { method: "POST", headers: h, body: JSON.stringify({ messages: msgs }) });
+            out[k] = r.status === 200 ? 200 : `${r.status} ${await r.text()}`;
+          }
+          return Response.json(out);
         }
         if (url.pathname === "/test-pb") return Response.json({ reply: await onPostback(env, url.searchParams.get("data") || "") });
         if (url.pathname === "/test-kv") return Response.json(await getJ(env, url.searchParams.get("k"), null));
